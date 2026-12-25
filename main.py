@@ -1,3 +1,4 @@
+
 import os
 import json
 import logging
@@ -21,66 +22,102 @@ from telegram.ext import (
 TOKEN = os.getenv("BOT_TOKEN")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 
-TIMEZONE = ZoneInfo("Asia/Kolkata")
+TZ = ZoneInfo("Asia/Kolkata")
 DATA_FILE = "offline_data.json"
 
 logging.basicConfig(level=logging.INFO)
 
 
 def now():
-    return datetime.now(TIMEZONE)
+    return datetime.now(TZ)
 
 
-def time_text(value=None):
-    value = value or now()
-    return value.strftime("%d %b %Y, %I:%M:%S %p")
+def stamp(value=None):
+    return (value or now()).strftime("%d %b %Y, %I:%M:%S %p")
 
 
 def load_data():
+    default = {
+        "offline": False,
+        "offline_since": None,
+        "waiting_users": [],
+        "notifications": True,
+    }
+
     try:
-        with open(DATA_FILE, "r") as file:
-            return json.load(file)
+        with open(DATA_FILE, "r") as f:
+            saved = json.load(f)
+            default.update(saved)
     except (FileNotFoundError, json.JSONDecodeError):
-        return {
-            "offline": False,
-            "offline_since": None,
-            "waiting_users": []
-        }
+        pass
+
+    return default
 
 
 def save_data(data):
-    with open(DATA_FILE, "w") as file:
-        json.dump(data, file, indent=2)
+    with open(DATA_FILE, "w") as f:
+        json.dump(data, f, indent=2)
 
 
-def control_keyboard():
+def keyboard(data):
+    notification_label = (
+        "🔔 Notifications: ON"
+        if data["notifications"]
+        else "🔕 Notifications: OFF"
+    )
+
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton(
                 "🌙 I'm offline",
-                callback_data="go_offline"
+                callback_data="offline"
+            ),
+            InlineKeyboardButton(
+                "🟢 I'm online",
+                callback_data="online"
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                notification_label,
+                callback_data="notifications"
             )
         ],
         [
             InlineKeyboardButton(
-                "🟢 I'm back online",
-                callback_data="go_online"
+                "📋 Dashboard",
+                callback_data="dashboard"
             )
         ]
     ])
 
 
+def dashboard_text(data):
+    status = "🌙 OFFLINE" if data["offline"] else "🟢 ONLINE"
+    alerts = "ON 🔔" if data["notifications"] else "OFF 🔕"
+
+    return (
+        "⚙️ SECRETARY DASHBOARD\n\n"
+        f"Status: {status}\n"
+        f"Notifications: {alerts}\n"
+        f"Waiting chats: {len(data['waiting_users'])}\n"
+        f"Offline since: {data['offline_since'] or '—'}\n\n"
+        "Choose an action below."
+    )
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != OWNER_ID:
         await update.message.reply_text(
-            "This is a private assistant."
+            "Welcome! This is Captain's secretary bot."
         )
         return
 
+    data = load_data()
+
     await update.message.reply_text(
-        "⚙️ Offline Assistant\n\n"
-        "Choose your availability:",
-        reply_markup=control_keyboard()
+        dashboard_text(data),
+        reply_markup=keyboard(data)
     )
 
 
@@ -90,109 +127,92 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     data = load_data()
 
-    if data["offline"]:
-        message = (
-            "🌙 Status: OFFLINE\n"
-            f"Since: {data['offline_since']}"
-        )
-    else:
-        message = "🟢 Status: ONLINE"
-
     await update.message.reply_text(
-        message,
-        reply_markup=control_keyboard()
+        dashboard_text(data),
+        reply_markup=keyboard(data)
     )
 
 
-async def change_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def button_handler(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
     query = update.callback_query
-    await query.answer()
 
     if query.from_user.id != OWNER_ID:
         await query.answer("Not authorised.", show_alert=True)
         return
 
+    await query.answer()
+
     data = load_data()
 
-    if query.data == "go_offline":
-        if data["offline"]:
-            await query.edit_message_text(
-                "🌙 You are already offline.\n\n"
-                f"Went offline: {data['offline_since']}",
-                reply_markup=control_keyboard()
-            )
-            return
-
-        data["offline"] = True
-        data["offline_since"] = time_text()
-        save_data(data)
-
-        await query.edit_message_text(
-            "🌙 Captain is now OFFLINE.\n\n"
-            f"🕒 Went offline: {data['offline_since']}\n\n"
-            "Your assistant is ready to receive messages.",
-            reply_markup=control_keyboard()
-        )
-
-    elif query.data == "go_online":
+    if query.data == "offline":
         if not data["offline"]:
-            await query.edit_message_text(
-                "🟢 You are already online.",
-                reply_markup=control_keyboard()
-            )
-            return
+            data["offline"] = True
+            data["offline_since"] = stamp()
+            save_data(data)
 
-        offline_time = data["offline_since"]
-        online_time = now()
-        waiting_users = data["waiting_users"][:]
+    elif query.data == "online":
+        if data["offline"]:
+            offline_since = data["offline_since"]
+            waiting = data["waiting_users"][:]
 
-        data["offline"] = False
-        data["offline_since"] = None
-        data["waiting_users"] = []
+            start_time = datetime.strptime(
+                offline_since,
+                "%d %b %Y, %I:%M:%S %p"
+            ).replace(tzinfo=TZ)
+
+            end_time = now()
+            seconds = int((end_time - start_time).total_seconds())
+
+            hours, remainder = divmod(seconds, 3600)
+            minutes, seconds = divmod(remainder, 60)
+
+            data["offline"] = False
+            data["offline_since"] = None
+            data["waiting_users"] = []
+            save_data(data)
+
+            for chat_id in waiting:
+                try:
+                    await context.bot.send_message(
+                        chat_id=chat_id,
+                        text=(
+                            "🟢 Captain is back online!\n\n"
+                            f"🕒 Returned: {stamp(end_time)}\n"
+                            f"⏳ Offline duration: "
+                            f"{hours}h {minutes}m {seconds}s\n\n"
+                            "Stay tuned!"
+                        )
+                    )
+                except Exception:
+                    logging.exception(
+                        "Could not notify chat %s", chat_id
+                    )
+
+    elif query.data == "notifications":
+        data["notifications"] = not data["notifications"]
         save_data(data)
 
-        duration = (
-            online_time -
-            datetime.strptime(
-                offline_time,
-                "%d %b %Y, %I:%M:%S %p"
-            ).replace(tzinfo=TIMEZONE)
-        )
-
-        hours, remainder = divmod(int(duration.total_seconds()), 3600)
-        minutes, seconds = divmod(remainder, 60)
-
-        await query.edit_message_text(
-            "🟢 Captain is BACK ONLINE!\n\n"
-            f"🕒 Came online: {time_text(online_time)}\n"
-            f"⏳ Offline duration: {hours}h {minutes}m {seconds}s\n"
-            f"📨 People to notify: {len(waiting_users)}",
-            reply_markup=control_keyboard()
-        )
-
-        for chat_id in waiting_users:
-            try:
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=(
-                        "🟢 Captain is back online!\n\n"
-                        f"🕒 Came online: {time_text(online_time)}\n"
-                        f"⏳ Offline duration: {hours}h {minutes}m {seconds}s\n\n"
-                        "Stay tuned!"
-                    )
-                )
-            except Exception:
-                logging.exception("Could not notify chat %s", chat_id)
+    await query.edit_message_text(
+        dashboard_text(data),
+        reply_markup=keyboard(data)
+    )
 
 
-async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message:
-        return
-
+async def receive_message(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    message = update.effective_message
     user = update.effective_user
     chat = update.effective_chat
 
-    if not user or user.is_bot or user.id == OWNER_ID:
+    if not message or not user or not chat:
+        return
+
+    if user.is_bot or user.id == OWNER_ID:
         return
 
     data = load_data()
@@ -200,37 +220,64 @@ async def receive_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not data["offline"]:
         return
 
-    chat_id = chat.id
-
-    if chat_id not in data["waiting_users"]:
-        data["waiting_users"].append(chat_id)
+    if chat.id not in data["waiting_users"]:
+        data["waiting_users"].append(chat.id)
         save_data(data)
 
-    await update.message.reply_text(
+    await message.reply_text(
         "🌙 My captain is currently offline.\n\n"
         f"🕒 Went offline: {data['offline_since']}\n"
-        f"📩 Message received: {time_text()}\n\n"
+        f"📩 Message received: {stamp()}\n\n"
         "Stay tuned!"
     )
+
+    if data["notifications"]:
+        username = (
+            f"@{user.username}"
+            if user.username
+            else "No username"
+        )
+
+        sender_name = user.full_name
+
+        message_text = message.text or "[Non-text message]"
+
+        await context.bot.send_message(
+            chat_id=OWNER_ID,
+            text=(
+                "🔔 SECRETARY ALERT\n\n"
+                f"👤 Sender: {sender_name}\n"
+                f"🔗 Username: {username}\n"
+                f"🆔 User ID: {user.id}\n"
+                f"🕒 Received: {stamp(message.date.astimezone(TZ))}\n\n"
+                f"💬 Message:\n{message_text}"
+            )
+        )
 
 
 def main():
     if not TOKEN or not OWNER_ID:
-        raise RuntimeError("BOT_TOKEN or OWNER_ID is missing!")
+        raise RuntimeError(
+            "BOT_TOKEN or OWNER_ID is missing!"
+        )
 
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("status", status))
-    app.add_handler(CallbackQueryHandler(change_status))
+
+    app.add_handler(
+        CallbackQueryHandler(button_handler)
+    )
+
     app.add_handler(
         MessageHandler(
-            filters.TEXT & ~filters.COMMAND,
+            filters.ALL & ~filters.COMMAND,
             receive_message
         )
     )
 
-    print("Offline Assistant started!")
+    print("Secretary Mode is running!")
     app.run_polling()
 
 
